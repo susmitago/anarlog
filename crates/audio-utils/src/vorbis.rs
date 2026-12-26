@@ -27,8 +27,12 @@ pub fn decode_vorbis_to_mono_wav_file(
     decode_vorbis_to_wav_file_with_mode(ogg_path, wav_path, DecodeMode::Mono)
 }
 
+/// Whether both channels carry the same audio, so that mono loses nothing.
+///
+/// Reads up to the first difference, and the whole file when there is none. The
+/// answer decides whether a recording is reduced to mono for good, and its start
+/// says little: both channels are silent until somebody speaks.
 pub fn ogg_has_identical_channels(ogg_path: impl AsRef<Path>) -> Result<bool, Error> {
-    const MAX_FRAMES_TO_CHECK: usize = 1000;
     const EPSILON: f32 = 1e-6;
 
     let ogg_reader = BufReader::new(File::open(ogg_path)?);
@@ -38,25 +42,19 @@ pub fn ogg_has_identical_channels(ogg_path: impl AsRef<Path>) -> Result<bool, Er
         return Ok(true);
     }
 
-    let mut frames_checked = 0;
     while let Some(block) = decoder.decode_audio_block()? {
-        let samples = block.samples();
-        if samples.len() < 2 {
+        let [left, right] = block.samples() else {
             continue;
+        };
+        if left.len() != right.len() {
+            return Err(Error::ChannelDataLengthMismatch { channel: 1 });
         }
-
-        let left = &samples[0];
-        let right = &samples[1];
-        let frame_count = left.len().min(right.len());
-
-        for i in 0..frame_count {
-            if (left[i] - right[i]).abs() > EPSILON {
-                return Ok(false);
-            }
-            frames_checked += 1;
-            if frames_checked >= MAX_FRAMES_TO_CHECK {
-                return Ok(true);
-            }
+        if left
+            .iter()
+            .zip(right.iter())
+            .any(|(l, r)| (l - r).abs() > EPSILON)
+        {
+            return Ok(false);
         }
     }
 
@@ -117,4 +115,55 @@ fn decode_vorbis_to_wav_file_with_mode(
     writer.flush()?;
     writer.finalize()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::{NonZeroU8, NonZeroU32};
+
+    const RATE: usize = 16_000;
+
+    fn tone(hz: f32, silent_frames: usize) -> Vec<f32> {
+        (0..RATE * 2)
+            .map(|i| {
+                if i < silent_frames {
+                    0.0
+                } else {
+                    (i as f32 / RATE as f32 * hz * std::f32::consts::TAU).sin() * 0.5
+                }
+            })
+            .collect()
+    }
+
+    fn identical(name: &str, left: &[f32], right: &[f32]) -> bool {
+        let path = std::env::temp_dir().join(format!("{name}-{}.ogg", std::process::id()));
+        let mut encoder = vorbis_rs::VorbisEncoderBuilder::new(
+            NonZeroU32::new(RATE as u32).unwrap(),
+            NonZeroU8::new(2).unwrap(),
+            File::create(&path).unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        encoder.encode_audio_block([left, right]).unwrap();
+        encoder.finish().unwrap();
+        let result = ogg_has_identical_channels(&path);
+        std::fs::remove_file(&path).unwrap();
+        result.unwrap()
+    }
+
+    #[test]
+    fn channels_that_differ_only_after_a_silent_start_are_not_identical() {
+        let (mic, speaker) = (tone(220.0, RATE), tone(880.0, RATE));
+        assert!(!identical("silent-start", &mic, &speaker));
+        assert!(!identical("one-side", &mic, &vec![0.0; mic.len()]));
+    }
+
+    #[test]
+    fn the_same_audio_on_both_channels_is_identical() {
+        let audio = tone(220.0, RATE);
+        assert!(identical("same", &audio, &audio));
+        assert!(identical("silence", &vec![0.0; RATE], &vec![0.0; RATE]));
+    }
 }
